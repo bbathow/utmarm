@@ -33,7 +33,7 @@ jobs:
     # KVM-accelerated ARM runner -> fast aarch64 bake. Free on public repos.
     # For private repos without ARM runner credit, swap to ubuntu-24.04 (x86_64 TCG, slow).
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 350  # GHA hard ceiling is 360 — TCG bake needs room
 
     env:
       DISK_GB: ${{ inputs.disk_gb || '40' }}
@@ -97,7 +97,7 @@ jobs:
 
       - name: Run cloud-init + provision.sh inside the VM
         if: ${{ env.BAKE == 'true' }}
-        timeout-minutes: 120
+        timeout-minutes: 300
         env:
           BAKE_SSH_KEY: ${{ github.workspace }}/ci-keys/runner
         run: ./ci/run-bake.sh

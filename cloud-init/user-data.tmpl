@@ -16,7 +16,7 @@ ssh_pwauth: false
 disable_root: true
 
 package_update: true
-package_upgrade: true
+package_upgrade: false  # skip ~10 min of apt upgrade on a fresh genericcloud image
 
 # Lightweight first-boot packages only.
 # Heavy installs (JDK21, Go, Node, agents, sonar-scanner) live in

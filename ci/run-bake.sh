@@ -31,13 +31,14 @@ DISK="$BUILD/disk-${DISK_GB}gb.qcow2"
 SEED="$BUILD/seed.iso"
 [[ -f "$DISK" && -f "$SEED" ]] || { echo "missing $DISK or $SEED — run ./build.sh first" >&2; exit 1; }
 
-# Pick acceleration: KVM if available, otherwise TCG.
-ACCEL="tcg"
+# Pick acceleration: KVM if available, otherwise multi-threaded TCG.
+# (kvm doesn't take thread=multi; tcg does and uses all host cores.)
 if [[ -e /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
-  ACCEL="kvm:tcg"
-  echo "==> KVM available — using $ACCEL"
+  ACCEL="kvm"
+  echo "==> KVM available — using kvm"
 else
-  echo "==> /dev/kvm not usable — falling back to TCG (slow)"
+  ACCEL="tcg,thread=multi"
+  echo "==> /dev/kvm not usable — falling back to TCG (multi-threaded, slow)"
 fi
 
 # UEFI firmware locations differ by distro/package
@@ -81,7 +82,7 @@ qemu-system-aarch64 \
   -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
   -device "virtio-net-pci,netdev=net0" \
   -device "virtio-rng-pci" \
-  -nographic \
+  -display none \
   -serial "file:$CONSOLE_LOG" \
   -qmp "unix:$QMP_SOCK,server,nowait" \
   -pidfile "$QEMU_PID_FILE" \
