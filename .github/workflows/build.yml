@@ -21,6 +21,14 @@ on:
         description: 'Run cloud-init + provision.sh inside the VM in CI (fully-baked image)'
         default: true
         type: boolean
+      runner_labels:
+        description: |
+          Runner label set as a JSON array.
+          Default ["ubuntu-24.04-arm"] = free GHA ARM runner, TCG, slow (1-4h).
+          Override with ["self-hosted","macos","arm64","hvf"] to use the Mac
+          runner (HVF acceleration, ~15 min).
+        default: '["ubuntu-24.04-arm"]'
+        type: string
   push:
     tags:
       - 'v*'
@@ -30,9 +38,9 @@ permissions:
 
 jobs:
   build:
-    # KVM-accelerated ARM runner -> fast aarch64 bake. Free on public repos.
-    # For private repos without ARM runner credit, swap to ubuntu-24.04 (x86_64 TCG, slow).
-    runs-on: ubuntu-24.04-arm
+    # Default: free GHA ARM runner (TCG, slow). Override via workflow_dispatch
+    # input `runner_labels` to e.g. ["self-hosted","macos","arm64","hvf"].
+    runs-on: ${{ fromJSON(inputs.runner_labels || '["ubuntu-24.04-arm"]') }}
     timeout-minutes: 350  # GHA hard ceiling is 360 — TCG bake needs room
 
     env:
@@ -43,14 +51,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Show runner capabilities
+        shell: bash
         run: |
           set -x
           uname -a
-          nproc
-          free -h
-          [ -e /dev/kvm ] && ls -l /dev/kvm || echo "no /dev/kvm"
+          if [[ "$(uname -s)" == "Linux" ]]; then
+            nproc; free -h
+            [ -e /dev/kvm ] && ls -l /dev/kvm || echo "no /dev/kvm"
+          else
+            sysctl -n hw.ncpu
+            sysctl -n hw.memsize | awk '{printf "RAM %.1f GB\n", $1/1073741824}'
+            sysctl -n kern.hv_support 2>/dev/null | grep -q '^1$' && echo "hvf available" || echo "no hvf"
+          fi
 
-      - name: Install dependencies
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -58,6 +73,18 @@ jobs:
             genisoimage cloud-image-utils \
             openssh-client netcat-openbsd socat \
             python3 curl
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          command -v brew >/dev/null || { echo "Homebrew required on this runner"; exit 1; }
+          # qemu bundles the option ROMs + UEFI firmware on macOS;
+          # cdrtools provides mkisofs. python3/curl/openssh ship with macOS.
+          for f in qemu cdrtools coreutils; do
+            brew list "$f" >/dev/null 2>&1 || brew install "$f"
+          done
+          qemu-system-aarch64 --version | head -1
 
       - name: Resolve SSH public key for dev user
         run: |

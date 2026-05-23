@@ -31,25 +31,34 @@ DISK="$BUILD/disk-${DISK_GB}gb.qcow2"
 SEED="$BUILD/seed.iso"
 [[ -f "$DISK" && -f "$SEED" ]] || { echo "missing $DISK or $SEED — run ./build.sh first" >&2; exit 1; }
 
-# Pick acceleration: KVM if available, otherwise multi-threaded TCG.
-# (kvm doesn't take thread=multi; tcg does and uses all host cores.)
-if [[ -e /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
+# Pick acceleration: HVF (macOS/Apple Silicon) > KVM (Linux) > TCG fallback.
+# Under HVF/KVM, -cpu must be "host"; under TCG it's "max".
+ACCEL=""
+CPU="max"
+if [[ "$(uname -s)" == "Darwin" ]] && sysctl -n kern.hv_support 2>/dev/null | grep -q '^1$'; then
+  ACCEL="hvf"
+  CPU="host"
+  echo "==> Hypervisor.framework available — using hvf"
+elif [[ -e /dev/kvm && -r /dev/kvm && -w /dev/kvm ]]; then
   ACCEL="kvm"
+  CPU="host"
   echo "==> KVM available — using kvm"
 else
   ACCEL="tcg,thread=multi"
-  echo "==> /dev/kvm not usable — falling back to TCG (multi-threaded, slow)"
+  echo "==> no HW accel — falling back to TCG (multi-threaded, slow)"
 fi
 
-# UEFI firmware locations differ by distro/package
+# UEFI firmware locations differ by distro / homebrew prefix
 EFI=""
 for cand in \
   /usr/share/qemu-efi-aarch64/QEMU_EFI.fd \
   /usr/share/AAVMF/AAVMF_CODE.fd \
-  /usr/share/edk2/aarch64/QEMU_EFI.fd; do
+  /usr/share/edk2/aarch64/QEMU_EFI.fd \
+  /opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+  /usr/local/share/qemu/edk2-aarch64-code.fd; do
   [[ -f "$cand" ]] && { EFI="$cand"; break; }
 done
-[[ -n "$EFI" ]] || { echo "no aarch64 UEFI firmware found — apt install qemu-efi-aarch64" >&2; exit 1; }
+[[ -n "$EFI" ]] || { echo "no aarch64 UEFI firmware found (Linux: apt install qemu-efi-aarch64; macOS: brew install qemu)" >&2; exit 1; }
 echo "==> firmware: $EFI"
 
 CONSOLE_LOG="$BUILD/bake-console.log"
@@ -68,12 +77,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> launching qemu-system-aarch64 (RAM ${BAKE_RAM_MB}M, vCPU $BAKE_VCPUS, accel $ACCEL)"
+echo "==> launching qemu-system-aarch64 (RAM ${BAKE_RAM_MB}M, vCPU $BAKE_VCPUS, accel $ACCEL, cpu $CPU)"
 qemu-system-aarch64 \
   -name utmarm-bake \
   -machine virt,gic-version=max \
   -accel "$ACCEL" \
-  -cpu max \
+  -cpu "$CPU" \
   -smp "$BAKE_VCPUS" \
   -m "${BAKE_RAM_MB}M" \
   -bios "$EFI" \
