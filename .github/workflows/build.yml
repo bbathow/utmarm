@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-arm qemu-utils qemu-efi-aarch64 \
+            qemu-system-arm qemu-utils qemu-efi-aarch64 ipxe-qemu \
             genisoimage cloud-image-utils \
             openssh-client netcat-openbsd socat \
             python3 curl
