@@ -1,0 +1,177 @@
+name: build-utmarm
+
+on:
+  workflow_dispatch:
+    inputs:
+      disk_gb:
+        description: 'Resized virtual disk size (GB)'
+        default: '40'
+        type: string
+      ssh_pubkey:
+        description: |
+          SSH public key for the dev user.
+          Leave blank to fetch from https://github.com/<actor>.keys.
+        default: ''
+        type: string
+      create_release:
+        description: 'Publish a GitHub Release with the baked image'
+        default: true
+        type: boolean
+      bake:
+        description: 'Run cloud-init + provision.sh inside the VM in CI (fully-baked image)'
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write  # needed for release upload
+
+jobs:
+  build:
+    # KVM-accelerated ARM runner -> fast aarch64 bake. Free on public repos.
+    # For private repos without ARM runner credit, swap to ubuntu-24.04 (x86_64 TCG, slow).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+
+    env:
+      DISK_GB: ${{ inputs.disk_gb || '40' }}
+      BAKE: ${{ inputs.bake || 'true' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show runner capabilities
+        run: |
+          set -x
+          uname -a
+          nproc
+          free -h
+          [ -e /dev/kvm ] && ls -l /dev/kvm || echo "no /dev/kvm"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-utils qemu-efi-aarch64 \
+            genisoimage cloud-image-utils \
+            openssh-client netcat-openbsd socat \
+            python3 curl
+
+      - name: Resolve SSH public key for dev user
+        run: |
+          set -euo pipefail
+          mkdir -p ci-keys
+          if [ -n "${{ inputs.ssh_pubkey }}" ]; then
+            printf '%s\n' "${{ inputs.ssh_pubkey }}" > ci-keys/user.pub
+          else
+            curl -fsSL "https://github.com/${{ github.actor }}.keys" -o ci-keys/user.pub
+          fi
+          [ -s ci-keys/user.pub ] || { echo "no SSH pubkey resolved"; exit 1; }
+          echo "--- baked-in public keys (user side) ---"
+          cat ci-keys/user.pub
+
+      - name: Generate ephemeral runner SSH key (for bake-time access)
+        if: ${{ env.BAKE == 'true' }}
+        run: |
+          ssh-keygen -t ed25519 -f ci-keys/runner -N '' -C "utmarm-ci-bake"
+          # Combined key file: user's key(s) + runner's ephemeral pubkey
+          cat ci-keys/user.pub ci-keys/runner.pub > ci-keys/combined.pub
+          echo "--- combined pubkey file ---"
+          cat ci-keys/combined.pub
+
+      - name: Build base disk + seed (no bake)
+        if: ${{ env.BAKE != 'true' }}
+        env:
+          SSH_PUBKEY_FILE: ${{ github.workspace }}/ci-keys/user.pub
+          BAKE_IN_CI: '0'
+        run: ./build.sh
+
+      - name: Build base disk + seed (CI-bake variant)
+        if: ${{ env.BAKE == 'true' }}
+        env:
+          SSH_PUBKEY_FILE: ${{ github.workspace }}/ci-keys/combined.pub
+          BAKE_IN_CI: '1'
+        run: ./build.sh
+
+      - name: Run cloud-init + provision.sh inside the VM
+        if: ${{ env.BAKE == 'true' }}
+        timeout-minutes: 120
+        env:
+          BAKE_SSH_KEY: ${{ github.workspace }}/ci-keys/runner
+        run: ./ci/run-bake.sh
+
+      - name: Rebuild seed.iso WITHOUT runner key (artifact hygiene)
+        if: ${{ env.BAKE == 'true' }}
+        env:
+          SSH_PUBKEY_FILE: ${{ github.workspace }}/ci-keys/user.pub
+          BAKE_IN_CI: '0'
+          FORCE_DOWNLOAD: '0'
+        run: |
+          # Re-render seed.iso with only the user's key.
+          # We do NOT touch the qcow2 here — it's already provisioned.
+          # (cloud-init is no-op on subsequent boots because the qcow2
+          #  records that it already ran on first boot.)
+          rm -f build/seed.iso build/seed-src/user-data
+          ./build.sh
+
+      - name: Compact baked qcow2
+        run: |
+          set -euo pipefail
+          IN="build/disk-${DISK_GB}gb.qcow2"
+          OUT="build/utmarm-${DISK_GB}gb.qcow2"
+          qemu-img info "$IN"
+          qemu-img convert -p -O qcow2 -c "$IN" "$OUT"
+          ls -lh build/
+          echo "QCOW2=$OUT" >> "$GITHUB_ENV"
+
+      - name: Generate manifest + checksums
+        run: |
+          set -euo pipefail
+          cd build
+          : > manifest.txt
+          {
+            echo "utmarm build $(date -u +%FT%TZ)"
+            echo "commit: ${GITHUB_SHA}"
+            echo "run:    ${GITHUB_RUN_ID}"
+            echo "baked:  ${BAKE}"
+            echo "disk:   ${DISK_GB} GB"
+            echo
+            ls -lh utmarm-${DISK_GB}gb.qcow2 seed.iso
+          } > manifest.txt
+          sha256sum utmarm-${DISK_GB}gb.qcow2 seed.iso > SHA256SUMS
+          cat manifest.txt SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: utmarm-${{ github.run_number }}
+          path: |
+            build/utmarm-${{ env.DISK_GB }}gb.qcow2
+            build/seed.iso
+            build/manifest.txt
+            build/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Create release
+        if: ${{ (inputs.create_release || startsWith(github.ref, 'refs/tags/')) && success() }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: utmarm build ${{ github.run_number }}
+          body: |
+            Debian 12 ARM64 dev-VM image for UTM SE on iPad.
+            - disk: ${{ env.DISK_GB }} GB
+            - baked: `${{ env.BAKE }}` (cloud-init + provision.sh ran in CI)
+            - commit: ${{ github.sha }}
+
+            On the iPad: download `utmarm-${{ env.DISK_GB }}gb.qcow2`, open UTM SE,
+            create a new VM per the project README. If `baked=true` you do NOT
+            need `seed.iso` — the disk is already fully provisioned.
+          files: |
+            build/utmarm-${{ env.DISK_GB }}gb.qcow2
+            build/seed.iso
+            build/SHA256SUMS
+            build/manifest.txt

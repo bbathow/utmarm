@@ -1,0 +1,132 @@
+#cloud-config
+hostname: utmarm
+timezone: Europe/Berlin
+preserve_hostname: false
+
+users:
+  - name: dev
+    gecos: utmarm dev user
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+__SSH_KEYS_BLOCK__
+
+ssh_pwauth: false
+disable_root: true
+
+package_update: true
+package_upgrade: true
+
+# Lightweight first-boot packages only.
+# Heavy installs (JDK21, Go, Node, agents, sonar-scanner) live in
+# /usr/local/sbin/provision.sh — run it yourself over SSH inside tmux.
+packages:
+  - build-essential
+  - git
+  - curl
+  - wget
+  - ca-certificates
+  - gnupg
+  - unzip
+  - jq
+  - tmux
+  - vim
+  - htop
+  - python3
+  - python3-pip
+  - python3-venv
+  - pipx
+
+write_files:
+  - path: /etc/apt/sources.list.d/backports.list
+    permissions: "0644"
+    content: |
+      deb http://deb.debian.org/debian bookworm-backports main
+
+  - path: /etc/ssh/sshd_config.d/utmarm.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      PermitRootLogin no
+      X11Forwarding no
+      AllowUsers dev
+
+  - path: /usr/local/sbin/provision.sh
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      # Heavy-install pass. Run once over SSH:  sudo /usr/local/sbin/provision.sh
+      # Use tmux — under UTM SE TCG this can take 30–60 min.
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      log() { printf '\n=== %s ===\n' "$*"; }
+
+      log "apt update"
+      apt-get update
+
+      log "Java 21 (LTS) from bookworm-backports + Maven"
+      apt-get install -y -t bookworm-backports openjdk-21-jdk-headless
+      apt-get install -y maven
+
+      log "Go (upstream tarball; apt ships 1.19)"
+      GO_VER="${GO_VER:-1.23.4}"
+      curl -fsSL "https://go.dev/dl/go${GO_VER}.linux-arm64.tar.gz" \
+        | tar -C /usr/local -xz
+      ln -sf /usr/local/go/bin/go    /usr/local/bin/go
+      ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt
+
+      log "Node.js LTS via NodeSource (for the coding-agent CLIs)"
+      curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+      apt-get install -y nodejs
+
+      log "GitHub CLI"
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+        | gpg --dearmor -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+      chmod 644 /etc/apt/keyrings/githubcli-archive-keyring.gpg
+      echo "deb [arch=arm64 signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list
+      apt-get update
+      apt-get install -y gh
+
+      log "sonar-scanner CLI"
+      SONAR_VER="${SONAR_VER:-6.2.1.4610}"
+      curl -fsSL -o /tmp/sonar.zip \
+        "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_VER}-linux-aarch64.zip"
+      unzip -q -o /tmp/sonar.zip -d /opt
+      ln -sf "/opt/sonar-scanner-${SONAR_VER}-linux-aarch64/bin/sonar-scanner" \
+        /usr/local/bin/sonar-scanner
+      rm -f /tmp/sonar.zip
+
+      log "Coding agents (npm globals, installed as dev)"
+      sudo -u dev -H bash -lc '
+        set -euo pipefail
+        mkdir -p "$HOME/.npm-global"
+        npm config set prefix "$HOME/.npm-global"
+        if ! grep -q "npm-global/bin" "$HOME/.bashrc"; then
+          echo "export PATH=\$HOME/.npm-global/bin:\$PATH" >> "$HOME/.bashrc"
+        fi
+        export PATH="$HOME/.npm-global/bin:$PATH"
+        npm install -g @anthropic-ai/claude-code
+        npm install -g @openai/codex
+        npm install -g @github/copilot
+      '
+
+      log "cleanup"
+      apt-get clean
+      rm -rf /var/lib/apt/lists/*
+
+      date -u +"%Y-%m-%dT%H:%M:%SZ" > /var/lib/provisioned
+      log "DONE — log out and back in to pick up the new PATH"
+
+runcmd:
+  - [ systemctl, enable, --now, ssh ]
+  - [ bash, -c, "systemctl reload ssh || systemctl restart ssh" ]
+__CI_BAKE_RUNCMD__
+
+final_message: |
+  utmarm: cloud-init finished after $UPTIME seconds.
+  Next: ssh dev@127.0.0.1 -p 2222   (from Terminus on the iPad)
+  Then (only if NOT baked in CI): tmux new -s prov && sudo /usr/local/sbin/provision.sh
