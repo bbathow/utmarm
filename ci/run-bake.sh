@@ -21,7 +21,7 @@ BUILD="$ROOT/build"
 DISK_GB="${DISK_GB:-40}"
 BAKE_RAM_MB="${BAKE_RAM_MB:-4096}"
 BAKE_VCPUS="${BAKE_VCPUS:-4}"
-BAKE_TIMEOUT_S="${BAKE_TIMEOUT_S:-7200}"
+BAKE_TIMEOUT_S="${BAKE_TIMEOUT_S:-14400}"  # 4h — TCG aarch64 can take 90+ min for the full provision
 SSH_PORT="${SSH_PORT:-2222}"
 
 [[ -n "${BAKE_SSH_KEY:-}" && -r "$BAKE_SSH_KEY" ]] \
@@ -124,19 +124,34 @@ done
 echo " up after $(elapsed)s"
 
 # --- Phase 2: wait for cloud-init to finish (then provision.sh) ---
+# Three terminal states to watch for:
+#   1. /var/lib/provisioned exists  -> success
+#   2. cloud-init status == error   -> module(s) failed (e.g. provision.sh non-zero)
+#   3. cloud-init status == done but no /var/lib/provisioned -> provision.sh failed silently
+# Without (2)+(3), a broken provision.sh would just hang until BAKE_TIMEOUT_S.
 echo "==> waiting for cloud-init + provision.sh ..."
+fail_cloudinit() {
+  echo
+  echo "==> $1"
+  ssh "${SSH_OPTS[@]}" 'sudo tail -n 120 /var/log/cloud-init-output.log' || true
+  echo "---"
+  ssh "${SSH_OPTS[@]}" 'sudo cloud-init status --long 2>/dev/null || true' || true
+  exit 1
+}
 while true; do
   if ssh "${SSH_OPTS[@]}" 'test -f /var/lib/provisioned' 2>/dev/null; then
     echo
     echo "==> /var/lib/provisioned present after $(elapsed)s"
     break
   fi
+  ci_status="$(ssh "${SSH_OPTS[@]}" 'sudo cloud-init status 2>/dev/null | awk "/^status:/ {print \$2}"' 2>/dev/null || echo "")"
+  case "$ci_status" in
+    error)    fail_cloudinit "cloud-init reported status: error" ;;
+    done)     fail_cloudinit "cloud-init done but /var/lib/provisioned missing — provision.sh failed" ;;
+  esac
   if (( $(elapsed) > BAKE_TIMEOUT_S )); then
-    echo "TIMEOUT waiting for provisioning"
-    ssh "${SSH_OPTS[@]}" 'sudo tail -n 80 /var/log/cloud-init-output.log' || true
-    exit 1
+    fail_cloudinit "TIMEOUT after ${BAKE_TIMEOUT_S}s"
   fi
-  # Print a heartbeat with a snippet of progress so the runner log shows life
   if [[ $(( $(elapsed) % 60 )) -lt 15 ]]; then
     ssh "${SSH_OPTS[@]}" 'sudo tail -n 3 /var/log/cloud-init-output.log 2>/dev/null | sed "s/^/  ci> /"' || true
   fi

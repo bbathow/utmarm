@@ -39,11 +39,6 @@ packages:
   - pipx
 
 write_files:
-  - path: /etc/apt/sources.list.d/backports.list
-    permissions: "0644"
-    content: |
-      deb http://deb.debian.org/debian bookworm-backports main
-
   - path: /etc/ssh/sshd_config.d/utmarm.conf
     permissions: "0644"
     content: |
@@ -63,12 +58,19 @@ write_files:
 
       log() { printf '\n=== %s ===\n' "$*"; }
 
+      log "Adoptium apt repo (Temurin JDK has first-class arm64 builds)"
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://packages.adoptium.net/artifactory/api/gpg/key/public \
+        | gpg --dearmor -o /etc/apt/keyrings/adoptium.gpg
+      chmod 644 /etc/apt/keyrings/adoptium.gpg
+      echo "deb [signed-by=/etc/apt/keyrings/adoptium.gpg] https://packages.adoptium.net/artifactory/deb bookworm main" \
+        > /etc/apt/sources.list.d/adoptium.list
+
       log "apt update"
       apt-get update
 
-      log "Java 21 (LTS) from bookworm-backports + Maven"
-      apt-get install -y -t bookworm-backports openjdk-21-jdk-headless
-      apt-get install -y maven
+      log "Temurin JDK 21 + Maven"
+      apt-get install -y temurin-21-jdk maven
 
       log "Go (upstream tarball; apt ships 1.19)"
       GO_VER="${GO_VER:-1.23.4}"
